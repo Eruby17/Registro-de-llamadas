@@ -26,8 +26,66 @@ st.markdown("""<style>
 .clock{text-align:center;font:600 56px monospace;color:#113f48;background:#eef6f4;padding:18px;border-radius:18px;margin:6px 0 16px}
 </style><div class="brand">CASA DORADA  ·  RESERVACIONES</div>""",unsafe_allow_html=True)
 
+class ConfigError(Exception):
+    pass
+
+def connection_settings():
+    from psycopg.conninfo import conninfo_to_dict
+    try:
+        uri=st.secrets.get("DATABASE_URL","")
+        password=st.secrets.get("DB_PASSWORD",None)
+    except Exception:
+        raise ConfigError("S01 · Revisa que Secrets esté guardado y tenga formato TOML válido.") from None
+    if not isinstance(uri,str) or not uri.strip():
+        raise ConfigError("S02 · Falta DATABASE_URL en el nivel principal de Secrets.")
+    uri=uri.strip()
+    if not uri.startswith(("postgresql://","postgres://")) or any(c.isspace() for c in uri) or uri.count("@")!=1 or "#" in uri:
+        raise ConfigError("S03 · Revisa la URI PostgreSQL. Si hay símbolos en la contraseña, usa DB_PASSWORD por separado y quita la contraseña de la URI.")
+    try:
+        cfg=conninfo_to_dict(uri)
+    except (psycopg.Error,ValueError,UnicodeError):
+        raise ConfigError("S03 · URI inválida. Copia de nuevo la URI de Session pooler, puerto 5432.") from None
+    if not all(cfg.get(k) for k in ("host","user","dbname")):
+        raise ConfigError("S04 · Faltan servidor, usuario o nombre de base en DATABASE_URL.")
+    if password is not None:
+        if not isinstance(password,str) or not password:
+            raise ConfigError("S05 · DB_PASSWORD debe ser un texto entre comillas.")
+        cfg["password"]=password
+    if not cfg.get("password") or cfg["password"].upper().startswith("[YOUR-"):
+        raise ConfigError("S05 · Falta la contraseña de la base de datos. Revisa DB_PASSWORD o DATABASE_URL.")
+    cfg.setdefault("sslmode","require")
+    cfg["connect_timeout"]=8
+    return cfg
+
 def db():
-    return psycopg.connect(st.secrets["DATABASE_URL"],row_factory=dict_row,connect_timeout=8,prepare_threshold=None)
+    return psycopg.connect(**connection_settings(),row_factory=dict_row,prepare_threshold=None)
+
+def diagnostic(exc):
+    if isinstance(exc,ConfigError):
+        return str(exc)
+    if isinstance(exc,KeyError):
+        return "S06 · Revisa ADMIN_PASSWORD en Secrets." if exc.args==("ADMIN_PASSWORD",) else "A01 · Falta un dato en la aplicación."
+    code=getattr(exc,"sqlstate",None)
+    msg=str(exc).lower()
+    if code in ("42P01","3F000","42703"):
+        return "T01 · Falta una tabla, esquema o columna. Verifica cd_llamadas en el proyecto conectado."
+    if code=="42501":
+        return "P01 · Permisos insuficientes. Revisa el usuario de conexión, los permisos y las políticas RLS."
+    if "tenant or user not found" in msg:
+        return "C01 · El pooler no reconoce el proyecto o usuario. Vuelve a copiar el usuario y el host juntos desde Connect."
+    if code=="28P01" or "password authentication failed" in msg or "wrong password" in msg:
+        return "C02 · Autenticación rechazada. Verifica la contraseña de PostgreSQL y el usuario de ese proyecto."
+    if "translate host" in msg or "resolve" in msg or "name or service" in msg:
+        return "C03 · No se pudo localizar el servidor. Revisa el host de Session pooler."
+    if code=="53300" or "max client" in msg or "too many connections" in msg:
+        return "C04 · Límite de conexiones alcanzado. Revisa el pooler."
+    if "timeout" in msg or "timed out" in msg or "unreachable" in msg or "refused" in msg:
+        return "C05 · Sin respuesta del servidor. Revisa el estado del proyecto, la red y Session pooler en puerto 5432."
+    if "ssl" in msg or "certificate" in msg:
+        return "C06 · Error de conexión segura. Verifica host, puerto y SSL."
+    if code and code.isalnum() and len(code)==5:
+        return "D01 · PostgreSQL devolvió SQLSTATE "+code
+    return "D02 · Falló la conexión o consulta. Verifica el proyecto, el usuario y el puerto del pooler."
 
 def query(sql,*args):
     with db() as conn:
@@ -58,7 +116,10 @@ def choices(title,items,key,n=3):
 def login():
     st.header("Iniciar turno")
     st.caption("Selecciona tu nombre para registrar tus llamadas.")
-    for i,a in enumerate(query("select * from cd_llamadas.agentes where activo order by id")):
+    available=query("select * from cd_llamadas.agentes where activo order by id")
+    if not available:
+        st.warning("T02 · Conexión establecida, pero no hay agentes visibles. Revisa agentes activos y permisos RLS.")
+    for i,a in enumerate(available):
         if i%2==0: cols=st.columns(2)
         if cols[i%2].button(a["nombre"],width="stretch",key=f"agent{i}"):
             token=secrets.token_urlsafe(32)
@@ -184,7 +245,12 @@ def reports():
 
 def main():
     value=browser(write=S.get("write"),keyname="cd_turno_v1",delay=max(0,int((S.get("expiry",0)-time.time())*1000)+500),key="session")
-    if not value:st.stop()
+    if not value:
+        st.caption("Iniciando sesión del navegador… Si este mensaje permanece, revisa interfaz/index.html y permite el almacenamiento local.")
+        if st.button("Comprobar conexión"):
+            query("select id from cd_llamadas.agentes limit 1")
+            st.success("Conexión y lectura correctas. Revisa la sesión del navegador.")
+        st.stop()
     if value.get("error"):st.error("Habilita el almacenamiento local en este navegador.");st.stop()
     if "write" in S:
         if value["id"]!=S.write["id"]:st.stop()
@@ -215,5 +281,7 @@ def main():
     record(agent,key)
 
 try:main()
-except (psycopg.Error,KeyError,FileNotFoundError):
-    st.error("No se pudo acceder a la configuración o a la base de datos. Revisa Secrets, la conexión y la instalación SQL.")
+except (ConfigError,psycopg.Error,KeyError,FileNotFoundError) as exc:
+    message=diagnostic(exc)
+    print("Registro de llamadas | "+message,flush=True)
+    st.error(message)
