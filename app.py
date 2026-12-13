@@ -4,8 +4,8 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import streamlit as st
 import streamlit.components.v1 as components
-import psycopg
-from psycopg.rows import dict_row
+import json, re, http.client
+
 import pandas as pd
 
 st.set_page_config(page_title="Llamadas · Casa Dorada",page_icon="☎",layout="centered")
@@ -23,74 +23,57 @@ st.markdown("""<style>
 .st-key-fin button{background:#ab3744!important;border:0;color:white!important}
 .st-key-Saliente button{background:#205686;color:white}
 .brand{letter-spacing:4px;font:600 14px Georgia;color:#98672a;margin-bottom:10px}
-.clock{text-align:center;font:600 56px monospace;color:#113f48;background:#eef6f4;padding:18px;border-radius:18px;margin:6px 0 16px}
+.clock{text-align:center;font:600 56px monospace;color:#5EEAD4;background:#1F2937;padding:18px;border-radius:18px;margin:6px 0 16px}
 </style><div class="brand">CASA DORADA  ·  RESERVACIONES</div>""",unsafe_allow_html=True)
 
 class ConfigError(Exception):
     pass
 
-def connection_settings():
-    from psycopg.conninfo import conninfo_to_dict
+def settings():
     try:
-        uri=st.secrets.get("DATABASE_URL","")
-        password=st.secrets.get("DB_PASSWORD",None)
+        section=st.secrets['supabase']
+        url=section['url'].strip().rstrip('/')
+        key=section['service_role_key'].strip()
     except Exception:
-        raise ConfigError("S01 · Revisa que Secrets esté guardado y tenga formato TOML válido.") from None
-    if not isinstance(uri,str) or not uri.strip():
-        raise ConfigError("S02 · Falta DATABASE_URL en el nivel principal de Secrets.")
-    uri=uri.strip()
-    if not uri.startswith(("postgresql://","postgres://")) or any(c.isspace() for c in uri) or uri.count("@")!=1 or "#" in uri:
-        raise ConfigError("S03 · Revisa la URI PostgreSQL. Si hay símbolos en la contraseña, usa DB_PASSWORD por separado y quita la contraseña de la URI.")
+        raise ConfigError("S01 · Revisa [supabase], url y service_role_key en Secrets.") from None
+    if not re.fullmatch(r"https://[a-z0-9]+\.supabase\.co",url):
+        raise ConfigError("S02 · Usa la URL https://tu-proyecto.supabase.co sin rutas.")
+    if not key.startswith(('sb_secret_', 'eyJ')) or not key.isascii() or any(c.isspace() for c in key):
+        raise ConfigError("S03 · Revisa la clave secreta de servidor en service_role_key.")
+    return url.split('//')[1],key
+
+def rpc(op,**datos):
+    host,key=settings()
+    headers={'apikey':key,'Content-Type':'application/json','Accept':'application/json'}
+    if key.startswith("eyJ"):
+        headers["Authorization"]="Bearer "+key
+    conn=http.client.HTTPSConnection(host,timeout=25)
     try:
-        cfg=conninfo_to_dict(uri)
-    except (psycopg.Error,ValueError,UnicodeError):
-        raise ConfigError("S03 · URI inválida. Copia de nuevo la URI de Session pooler, puerto 5432.") from None
-    if not all(cfg.get(k) for k in ("host","user","dbname")):
-        raise ConfigError("S04 · Faltan servidor, usuario o nombre de base en DATABASE_URL.")
-    if password is not None:
-        if not isinstance(password,str) or not password:
-            raise ConfigError("S05 · DB_PASSWORD debe ser un texto entre comillas.")
-        cfg["password"]=password
-    if not cfg.get("password") or cfg["password"].upper().startswith("[YOUR-"):
-        raise ConfigError("S05 · Falta la contraseña de la base de datos. Revisa DB_PASSWORD o DATABASE_URL.")
-    cfg.setdefault("sslmode","require")
-    cfg["connect_timeout"]=8
-    return cfg
-
-def db():
-    return psycopg.connect(**connection_settings(),row_factory=dict_row,prepare_threshold=None)
-
-def diagnostic(exc):
-    if isinstance(exc,ConfigError):
-        return str(exc)
-    if isinstance(exc,KeyError):
-        return "S06 · Revisa ADMIN_PASSWORD en Secrets." if exc.args==("ADMIN_PASSWORD",) else "A01 · Falta un dato en la aplicación."
-    code=getattr(exc,"sqlstate",None)
-    msg=str(exc).lower()
-    if code in ("42P01","3F000","42703"):
-        return "T01 · Falta una tabla, esquema o columna. Verifica cd_llamadas en el proyecto conectado."
-    if code=="42501":
-        return "P01 · Permisos insuficientes. Revisa el usuario de conexión, los permisos y las políticas RLS."
-    if "tenant or user not found" in msg:
-        return "C01 · El pooler no reconoce el proyecto o usuario. Vuelve a copiar el usuario y el host juntos desde Connect."
-    if code=="28P01" or "password authentication failed" in msg or "wrong password" in msg:
-        return "C02 · Autenticación rechazada. Verifica la contraseña de PostgreSQL y el usuario de ese proyecto."
-    if "translate host" in msg or "resolve" in msg or "name or service" in msg:
-        return "C03 · No se pudo localizar el servidor. Revisa el host de Session pooler."
-    if code=="53300" or "max client" in msg or "too many connections" in msg:
-        return "C04 · Límite de conexiones alcanzado. Revisa el pooler."
-    if "timeout" in msg or "timed out" in msg or "unreachable" in msg or "refused" in msg:
-        return "C05 · Sin respuesta del servidor. Revisa el estado del proyecto, la red y Session pooler en puerto 5432."
-    if "ssl" in msg or "certificate" in msg:
-        return "C06 · Error de conexión segura. Verifica host, puerto y SSL."
-    if code and code.isalnum() and len(code)==5:
-        return "D01 · PostgreSQL devolvió SQLSTATE "+code
-    return "D02 · Falló la conexión o consulta. Verifica el proyecto, el usuario y el puerto del pooler."
-
-def query(sql,*args):
-    with db() as conn:
-        cur=conn.execute(sql,args)
-        return cur.fetchall() if cur.description else []
+        conn.request("POST","/rest/v1/rpc/cd_llamadas_api_v1",
+                     json.dumps(dict(op=op,datos=datos)).encode(),headers)
+        resp=conn.getresponse()
+        raw=resp.read()
+        try:
+            body=json.loads(raw)
+        except (ValueError,UnicodeError):
+            body=None
+        if resp.status==401:
+            raise ConfigError("C01 · Clave rechazada. Revisa que esté completa y corresponda al mismo proyecto.")
+        if resp.status==404:
+            raise ConfigError("C02 · Revisa la URL, la Data API y la ejecución de conectar_api.sql en ese proyecto.")
+        if resp.status==403:
+            raise ConfigError("C03 · Acceso denegado. Verifica la clave de servidor y los permisos del SQL.")
+        if resp.status!=200 or body is None:
+            code=body.get('code','') if isinstance(body,dict) else ''
+            tag=code if re.fullmatch(r'[A-Z0-9]{5,9}',str(code)) else ''
+            raise ConfigError(f"C04 · Respuesta HTTP {resp.status} {tag}. Comprueba la función SQL y el proyecto.")
+        if isinstance(body,dict) and body.get("error"):
+            raise ConfigError("La sesión venció o cambió la llamada. Actualiza la página para continuar.")
+        return body
+    except (OSError,http.client.HTTPException,ValueError):
+        raise ConfigError("C05 · No hubo respuesta válida de Supabase. Verifica la red y actualiza antes de repetir la acción.") from None
+    finally:
+        conn.close()
 
 def digest(token):
     return hashlib.sha256(token.encode()).hexdigest()
@@ -116,31 +99,32 @@ def choices(title,items,key,n=3):
 def login():
     st.header("Iniciar turno")
     st.caption("Selecciona tu nombre para registrar tus llamadas.")
-    available=query("select * from cd_llamadas.agentes where activo order by id")
-    if not available:
-        st.warning("T02 · Conexión establecida, pero no hay agentes visibles. Revisa agentes activos y permisos RLS.")
+    available=rpc("agentes")
+    if not available:st.warning("Conectado. No hay agentes activos visibles.")
     for i,a in enumerate(available):
         if i%2==0: cols=st.columns(2)
         if cols[i%2].button(a["nombre"],width="stretch",key=f"agent{i}"):
             token=secrets.token_urlsafe(32)
-            with db() as conn:
-                conn.execute("delete from cd_llamadas.turnos where vence<=now()")
-                conn.execute("insert into cd_llamadas.turnos values(%s,%s,now()+interval '8 hours')",(digest(token),a["id"]))
+            rpc("entrar",token=digest(token),agente=a["id"])
+
+
             switch(token)
 
 def record(agent,key):
-    aid=agent["id"]
-    pending=query("select * from cd_llamadas.llamadas where agente=%s and motivo is null",aid)
+    pending=[agent["pendiente"]] if agent.get("pendiente") else []
+
     if not pending:
         if S.pop("saved",False):st.success("Llamada guardada")
         st.markdown('<div class="clock">00:00:00</div>',unsafe_allow_html=True)
         for col,t in zip(st.columns(2),["Entrante","Saliente"]):
             if col.button("Llamada "+t.lower(),key=t,type="primary" if t=="Entrante" else "secondary",width="stretch"):
-                query("""insert into cd_llamadas.llamadas(agente,turno,tipo)
-                select agente,token,%s from cd_llamadas.turnos where token=%s and vence>now() on conflict do nothing""",t,key)
+                rpc("iniciar",token=key,tipo=t)
+
                 st.rerun()
         return
-    row=pending[0]
+    row=pending[0].copy()
+    for col in ("inicio","fin"):
+        if row[col]:row[col]=datetime.fromisoformat(row[col])
     cid=row["id"]
     st.caption("Llamada "+row["tipo"].lower())
     if not row["fin"]:
@@ -151,7 +135,7 @@ def record(agent,key):
             st.markdown(f'<div class="clock">{elapsed}</div>',unsafe_allow_html=True)
         clock()
         if st.button("Finalizar llamada",key="fin",width="stretch"):
-            query("update cd_llamadas.llamadas set fin=clock_timestamp() where id=%s and agente=%s and fin is null",cid,aid)
+            rpc("finalizar",token=key,id=cid)
             st.rerun()
         return
     st.subheader("Duración · "+duration((row["fin"]-row["inicio"]).total_seconds()))
@@ -168,8 +152,9 @@ def record(agent,key):
             if not reason or (reason==TRANSFER and not dept):
                 st.warning("Selecciona el motivo y, si corresponde, el departamento.")
                 return
-            query("""update cd_llamadas.llamadas set motivo=%s,departamento=%s,resultado=%s,huesped=%s,telefono=%s,notas=%s
-            where id=%s and agente=%s and fin is not null and motivo is null""",reason,dept,outcome,name.strip() or None,phone.strip() or None,notes.strip() or None,cid,aid)
+            rpc("guardar",token=key,id=cid,motivo=reason,departamento=dept,resultado=outcome,
+                huesped=name.strip() or None,telefono=phone.strip() or None,notas=notes.strip() or None)
+
             for suffix in "mdr":S.pop(prefix+suffix,None)
             S.saved=True
             st.rerun()
@@ -179,16 +164,14 @@ def authorize():
     with st.form("acceso",clear_on_submit=True):
         pwd=st.text_input("Contraseña de administrador",type="password")
         if st.form_submit_button("Acceder"):
-            with db() as conn:
-                state=conn.execute("select fallos,hasta>now() as bloqueo from cd_llamadas.acceso where id=1 for update").fetchone()
-                if state["bloqueo"]:st.warning("Acceso bloqueado temporalmente. Espera cinco minutos.")
-                elif pwd and secrets.compare_digest(pwd.encode(),str(st.secrets["ADMIN_PASSWORD"]).encode()):
-                    conn.execute("update cd_llamadas.acceso set fallos=0,hasta=null where id=1")
-                    S.until=time.time()+900
-                else:
-                    conn.execute("""update cd_llamadas.acceso set fallos=mod(fallos+1,5),
-                    hasta=case when fallos>=4 then now()+interval '5 minutes' end where id=1""")
-                    st.error("Contraseña incorrecta.")
+            password=st.secrets.get("ADMIN_PASSWORD") or st.secrets.get("supabase",{}).get("ADMIN_PASSWORD")
+            if not password:raise ConfigError("S04 · Agrega ADMIN_PASSWORD antes de [supabase] en Secrets.")
+            valid=bool(pwd) and secrets.compare_digest(pwd.encode(),str(password).encode())
+            status=rpc("acceso",valido=valid)
+            if status=="bloqueado":st.warning("Espera cinco minutos para volver a intentar.")
+            elif valid and status=="ok":S.until=time.time()+900
+            else:st.error("Contraseña incorrecta.")
+
             if S.get("until",0)>time.time():st.rerun()
     return False
 
@@ -197,19 +180,19 @@ def reports():
     if st.button("Cerrar administración"):
         S.until=0
         st.rerun()
-    agents=query("select * from cd_llamadas.agentes order by id")
+    agents=rpc("todos")
     with st.expander("Administración de agentes"):
         for a in agents:
             x,y=st.columns([2,1])
             x.write(a["nombre"])
             if y.button("Desactivar" if a["activo"] else "Activar",key="edit"+str(a["id"])):
-                query("""update cd_llamadas.agentes set activo=not activo where id=%s and not exists
-                (select 1 from cd_llamadas.llamadas where agente=%s and motivo is null)""",a["id"],a["id"])
+                rpc("activar",agente=a["id"],activo=not a["activo"])
+
                 st.rerun()
         st.caption("Finaliza las llamadas pendientes antes de desactivar un agente.")
         new=st.text_input("Nuevo agente",max_chars=80).strip()
         if st.button("Agregar agente") and new:
-            query("insert into cd_llamadas.agentes(nombre) values(%s) on conflict do nothing",new)
+            rpc("agregar",nombre=new)
             st.rerun()
     today=datetime.now(TZ).date()
     x,y,z=st.columns(3)
@@ -217,14 +200,13 @@ def reports():
     end=y.date_input("Hasta",today)
     who=z.selectbox("Agente",["Todos"]+[a["nombre"] for a in agents])
     if start>end:return st.warning("Revisa las fechas.")
-    rows=query("""select a.nombre as "Agente",l.inicio as "Inicio",floor(extract(epoch from fin-inicio))::int as "Segundos",
-    tipo as "Tipo",motivo as "Motivo",departamento as "Destino",resultado as "Resultado",huesped as "Huésped",
-    telefono as "Teléfono",notas as "Comentarios" from cd_llamadas.llamadas l join cd_llamadas.agentes a on a.id=l.agente
-    where motivo is not null and inicio>=%s and inicio<%s order by inicio desc""",
-    datetime.combine(start,datetime.min.time(),TZ),datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ))
+    rows=rpc("informe",desde=datetime.combine(start,datetime.min.time(),TZ).isoformat(),
+             hasta=datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ).isoformat(),
+             nombre=None if who=="Todos" else who)
+
     df=pd.DataFrame([r for r in rows if who=="Todos" or r["Agente"]==who])
     if df.empty:return st.info("Sin llamadas guardadas en este periodo.")
-    df["Inicio"]=pd.to_datetime(df.Inicio,utc=True).dt.tz_convert(TZ).dt.tz_localize(None)
+    df["Inicio"]=pd.to_datetime(df.Inicio,utc=True,format="mixed").dt.tz_convert(TZ).dt.tz_localize(None)
     df["Duración"]=df.Segundos.map(duration)
     x,y,z=st.columns(3)
     x.metric("Llamadas",len(df))
@@ -246,10 +228,10 @@ def reports():
 def main():
     value=browser(write=S.get("write"),keyname="cd_turno_v1",delay=max(0,int((S.get("expiry",0)-time.time())*1000)+500),key="session")
     if not value:
-        st.caption("Iniciando sesión del navegador… Si este mensaje permanece, revisa interfaz/index.html y permite el almacenamiento local.")
-        if st.button("Comprobar conexión"):
-            query("select id from cd_llamadas.agentes limit 1")
-            st.success("Conexión y lectura correctas. Revisa la sesión del navegador.")
+        st.caption("Iniciando sesión del navegador…")
+        if st.button("Probar conexión"):
+            rpc("agentes")
+            st.success("Conexión correcta. Si la pantalla no cambia, revisa interfaz/index.html y el almacenamiento local.")
         st.stop()
     if value.get("error"):st.error("Habilita el almacenamiento local en este navegador.");st.stop()
     if "write" in S:
@@ -259,8 +241,9 @@ def main():
     if S.get("identity")!=key:
         S.identity=key
         S.until=0
-    agents=query("""select a.*,t.vence from cd_llamadas.turnos t join cd_llamadas.agentes a on a.id=t.agente
-    where t.token=%s and t.vence>now() and a.activo""",key) if value["token"] else []
+    agents=rpc("sesion",token=key) if value["token"] else []
+    if agents:agents[0]["vence"]=datetime.fromisoformat(agents[0]["vence"])
+
     if value["token"] and not agents:switch()
     page=st.sidebar.radio("Casa Dorada",["Registro de llamadas","Reportes y administración"])
     if page!="Registro de llamadas":
@@ -276,12 +259,12 @@ def main():
     x,y=st.columns([3,1],vertical_alignment="center")
     x.write("🟢 **"+agent["nombre"]+"** · Turno activo")
     if y.button("Cambiar agente",width="stretch"):
-        query("delete from cd_llamadas.turnos where token=%s",key)
+        rpc("salir",token=key)
         switch()
     record(agent,key)
 
-try:main()
-except (ConfigError,psycopg.Error,KeyError,FileNotFoundError) as exc:
-    message=diagnostic(exc)
-    print("Registro de llamadas | "+message,flush=True)
-    st.error(message)
+try:
+    settings()
+    main()
+except ConfigError as exc:
+    st.error(str(exc))
