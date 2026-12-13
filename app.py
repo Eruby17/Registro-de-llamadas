@@ -272,7 +272,6 @@ def reports():
     x.metric("Llamadas",len(df))
     y.metric("Tiempo total",duration(df.Segundos.sum()))
     z.metric("Promedio",duration(df.Segundos.mean()))
-    st.bar_chart(df.groupby("Agente").size().rename("Llamadas"),color="#14756C")
     st.dataframe(df,hide_index=True)
     data=io.BytesIO()
     with pd.ExcelWriter(data,engine="openpyxl") as writer:
