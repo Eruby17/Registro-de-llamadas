@@ -13,7 +13,7 @@ S=st.session_state
 TZ=ZoneInfo("America/Mazatlan")
 TRANSFER="Transferencia a otro departamento"
 MOTIVOS=["Cotización","Reservación","Seguimiento","Modificación","Cancelación","Transportación","All Inclusive","Upgrade","Información general",TRANSFER,"Queja","Otro"]
-DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos","Bodas"]
+DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos y Bodas"]
 RESULTADOS=["Venta concretada","Cotización enviada","Seguimiento","Resuelto","Sin respuesta","Transferida"]
 browser=components.declare_component("cd_sesion",path=str(Path(__file__).parent/"interfaz"))
 st.markdown("""<style>
@@ -101,6 +101,8 @@ MARCA=" | Se tomó mensaje"
 
 def desglosar(row):
     item=dict(row)
+    if item.get("Destino") in ("Grupos","Bodas"):
+        item["Destino"]="Grupos y Bodas"
     result=item.get("Resultado") or "Sin registro"
     marked=result.endswith(MARCA)
     result=result.removesuffix(MARCA)
@@ -247,7 +249,7 @@ def reports():
              hasta=datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ).isoformat(),
              nombre=None if who=="Todos" else who)
 
-    df=pd.DataFrame([desglosar(r) for r in rows
+    df=pd.DataFrame([r for r in map(desglosar,rows)
         if (who=="Todos" or r["Agente"]==who)
         and (direction=="Todas" or r["Tipo"]==direction)
         and (reason=="Todos" or r["Motivo"]==reason)
