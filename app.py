@@ -13,8 +13,8 @@ S=st.session_state
 TZ=ZoneInfo("America/Mazatlan")
 TRANSFER="Transferencia a otro departamento"
 MOTIVOS=["Cotización","Reservación","Seguimiento","Modificación","Cancelación","Transportación","All Inclusive","Upgrade","Información general",TRANSFER,"Queja","Otro"]
-DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades"]
-RESULTADOS=["Venta concretada","Cotización enviada","Seguimiento","Resuelto","Sin respuesta","Venta perdida","Transferida"]
+DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos","Bodas"]
+RESULTADOS=["Venta concretada","Cotización enviada","Seguimiento","Resuelto","Sin respuesta","Transferida"]
 browser=components.declare_component("cd_sesion",path=str(Path(__file__).parent/"interfaz"))
 st.markdown("""<style>
 .block-container{padding-top:3rem;max-width:950px}
@@ -96,6 +96,34 @@ def choices(title,items,key,n=3):
             st.rerun()
     return S.get(key)
 
+RESPUESTAS=["Contestó","No contestó","Línea ocupada"]
+MARCA=" | Se tomó mensaje"
+
+def desglosar(row):
+    item=dict(row)
+    result=item.get("Resultado") or "Sin registro"
+    marked=result.endswith(MARCA)
+    result=result.removesuffix(MARCA)
+    item["Resultado"]=result
+    item["Se tomó mensaje"]="—"
+    if item.get("Motivo")==TRANSFER and result in RESPUESTAS:
+        item["Se tomó mensaje"]="Sí" if marked else "No"
+    return item
+
+def resumen_atencion(df):
+    transfers=df[df.Motivo==TRANSFER]
+    items=[]
+    for dept,group in transfers.groupby("Destino"):
+        counts=group.Resultado.value_counts()
+        answered,missed,busy=[int(counts.get(r,0)) for r in RESPUESTAS]
+        known=answered+missed+busy
+        items.append({"Departamento":dept,"Intentos":len(group),"Contestó":answered,
+                      "No contestó":missed,"Línea ocupada":busy,"Sin clasificar":len(group)-known,
+                      "Mensajes":int(group["Se tomó mensaje"].eq("Sí").sum()),
+                      "Atención":f"{answered/known:.1%}" if known else "—"})
+    return pd.DataFrame(items)
+
+
 def login():
     st.header("Iniciar turno")
     st.caption("Selecciona tu nombre para registrar tus llamadas.")
@@ -142,7 +170,12 @@ def record(agent,key):
     prefix=str(cid)
     reason=choices("Motivo de la llamada",MOTIVOS,prefix+"m")
     dept=choices("Departamento de destino",DESTINOS,prefix+"d") if reason==TRANSFER else None
-    outcome=choices("Resultado",RESULTADOS,prefix+"r")
+    if reason==TRANSFER:
+        outcome=choices("Resultado de la transferencia",RESPUESTAS,prefix+"t")
+        if st.checkbox("Se tomó mensaje",key=prefix+"mensaje") and outcome:
+            outcome+=MARCA
+    else:
+        outcome=choices("Resultado",RESULTADOS,prefix+"r")
     with st.container(key="info"+prefix):
         a,b=st.columns(2)
         name=a.text_input("Nombre del huésped (opcional)",key=prefix+"guest",max_chars=120)
@@ -152,10 +185,13 @@ def record(agent,key):
             if not reason or (reason==TRANSFER and not dept):
                 st.warning("Selecciona el motivo y, si corresponde, el departamento.")
                 return
+            if reason==TRANSFER and not outcome:
+                st.warning("Selecciona el resultado de la transferencia.")
+                return
             rpc("guardar",token=key,id=cid,motivo=reason,departamento=dept,resultado=outcome,
                 huesped=name.strip() or None,telefono=phone.strip() or None,notas=notes.strip() or None)
 
-            for suffix in "mdr":S.pop(prefix+suffix,None)
+            for suffix in "mdrt":S.pop(prefix+suffix,None)
             S.saved=True
             st.rerun()
 
@@ -199,13 +235,35 @@ def reports():
     start=x.date_input("Desde",today.replace(day=1))
     end=y.date_input("Hasta",today)
     who=z.selectbox("Agente",["Todos"]+[a["nombre"] for a in agents])
+    left,middle,right=st.columns(3)
+    direction=left.selectbox("Tipo de llamada",["Todas","Entrante","Saliente"])
+    reason=middle.selectbox("Motivo",["Todos",*MOTIVOS])
+    destination=right.selectbox("Departamento",["Todos",*DESTINOS],
+                                disabled=reason not in ("Todos",TRANSFER))
+    if reason not in ("Todos",TRANSFER):
+        destination="Todos"
     if start>end:return st.warning("Revisa las fechas.")
     rows=rpc("informe",desde=datetime.combine(start,datetime.min.time(),TZ).isoformat(),
              hasta=datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ).isoformat(),
              nombre=None if who=="Todos" else who)
 
-    df=pd.DataFrame([r for r in rows if who=="Todos" or r["Agente"]==who])
-    if df.empty:return st.info("Sin llamadas guardadas en este periodo.")
+    df=pd.DataFrame([desglosar(r) for r in rows
+        if (who=="Todos" or r["Agente"]==who)
+        and (direction=="Todas" or r["Tipo"]==direction)
+        and (reason=="Todos" or r["Motivo"]==reason)
+        and (destination=="Todos" or r.get("Destino")==destination)])
+    if df.empty:return st.info("No hay llamadas que coincidan con los filtros.")
+    summary=resumen_atencion(df)
+    if not summary.empty:
+        st.subheader("Atención por departamento")
+        st.dataframe(summary,hide_index=True,width="stretch")
+        st.caption("Atención = contestadas ÷ intentos con resultado conocido, incluida la línea ocupada. Los registros anteriores sin respuesta explícita quedan sin clasificar. Los mensajes se cuentan por separado.")
+    st.subheader("Detalle de llamadas")
+    options=sorted(df.Resultado.unique().tolist())
+    selected=st.selectbox("Resultado",["Todos",*options])
+    if selected!="Todos":
+        df=df.loc[df.Resultado==selected].copy()
+        st.caption("El filtro de resultado se aplica al detalle, las métricas siguientes y la hoja Llamadas. El resumen conserva todos los resultados.")
     df["Inicio"]=pd.to_datetime(df.Inicio,utc=True,format="mixed").dt.tz_convert(TZ).dt.tz_localize(None)
     df["Duración"]=df.Segundos.map(duration)
     x,y,z=st.columns(3)
@@ -217,13 +275,17 @@ def reports():
     data=io.BytesIO()
     with pd.ExcelWriter(data,engine="openpyxl") as writer:
         df.to_excel(writer,index=False,sheet_name="Llamadas",freeze_panes=(1,0))
+        if not summary.empty:
+            summary.to_excel(writer,index=False,sheet_name="Atención por departamento",freeze_panes=(1,1))
+            for col in writer.sheets["Atención por departamento"].columns:
+                writer.sheets["Atención por departamento"].column_dimensions[col[0].column_letter].width=19
         sheet=writer.sheets["Llamadas"]
         sheet.auto_filter.ref=sheet.dimensions
         for col in sheet.columns:
             sheet.column_dimensions[col[0].column_letter].width=min(55,max(len(str(c.value)) for c in col)+4)
             for c in col:
                 if isinstance(c.value,str):c.data_type="s"
-    st.download_button("Descargar Excel",data.getvalue(),f"Llamadas_{start}_{end}.xlsx")
+    st.download_button("Descargar Excel",data.getvalue(),f"Llamadas_{direction}_{start}_{end}.xlsx")
 
 def main():
     value=browser(write=S.get("write"),keyname="cd_turno_v1",delay=max(0,int((S.get("expiry",0)-time.time())*1000)+500),key="session")
