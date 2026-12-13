@@ -1,0 +1,24 @@
+<!doctype html><meta charset="utf-8"><script>
+const send=(type,data={})=>parent.postMessage({isStreamlitMessage:true,type:'streamlit:'+type,...data},'*')
+let last=null,timer,sent=false
+addEventListener('message',e=>{
+ if(e.source!==parent||e.data.type!=='streamlit:render')return
+ const {write,keyname,delay}=e.data.args
+ clearTimeout(timer)
+ function emit(value){send('setComponentValue',{value,dataType:'json'})}
+ try{
+ if(write && write.id!==last){
+   last=write.id
+   if(write.token)localStorage.setItem(keyname,write.token)
+   else localStorage.removeItem(keyname)
+ }
+ const read=()=>localStorage.getItem(keyname)||''
+ const sync=()=>emit({token:read(),id:last})
+ onstorage=ev=>{if(ev.key===keyname)sync()}
+ if(!sent||write){sent=true;sync()}
+ if(delay>0)timer=setTimeout(()=>emit({token:read(),id:last,tick:Date.now()}),delay)
+ }catch{emit({error:true})}
+ send('setFrameHeight',{height:0})
+})
+send('componentReady',{apiVersion:1})
+</script>
