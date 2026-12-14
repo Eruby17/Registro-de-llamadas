@@ -12,7 +12,7 @@ st.set_page_config(page_title="Llamadas · Casa Dorada",page_icon="☎",layout="
 S=st.session_state
 TZ=ZoneInfo("America/Mazatlan")
 TRANSFER="Transferencia a otro departamento"
-MOTIVOS=["Cotización","Reservación","Seguimiento","Modificación","Cancelación","Transportación","All Inclusive","Daypass","Upgrade","Información general",TRANSFER,"Queja","Otro"]
+MOTIVOS=["Cotización","Reservación","Agente de OTA (Expedia u otra)","Seguimiento","Modificación","Cancelación","Transportación","All Inclusive","Daypass","Upgrade","Información general",TRANSFER,"Queja","Otro"]
 DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos y Bodas"]
 RESULTADOS=["Venta concretada","Cotización enviada","Seguimiento","Resuelto","Sin respuesta","Transferida"]
 browser=components.declare_component("cd_sesion",path=str(Path(__file__).parent/"interfaz"))
@@ -181,7 +181,7 @@ def record(agent,key):
     with st.container(key="info"+prefix):
         a,b=st.columns(2)
         name=a.text_input("Nombre del huésped (opcional)",key=prefix+"guest",max_chars=120)
-        phone=b.text_input("Teléfono (opcional)",key=prefix+"phone",max_chars=35,placeholder=)
+        phone=b.text_input("Teléfono (opcional)",key=prefix+"phone",max_chars=20,placeholder="Solo número, sin +52")
         notes=st.text_area("Comentarios (opcional)",key=prefix+"notes",max_chars=500,height=85,placeholder="Evita incluir datos de pago.")
         if st.button("Guardar llamada",type="primary",width="stretch"):
             if not reason or (reason==TRANSFER and not dept):
@@ -190,8 +190,9 @@ def record(agent,key):
             if reason==TRANSFER and not outcome:
                 st.warning("Selecciona el resultado de la transferencia.")
                 return
+            phone_number=re.sub(r"^\s*(?:\+52|0052)\s*", "", phone.strip())
             rpc("guardar",token=key,id=cid,motivo=reason,departamento=dept,resultado=outcome,
-                huesped=name.strip() or None,telefono=phone.strip() or None,notas=notes.strip() or None)
+                huesped=name.strip() or None,telefono=phone_number or None,notas=notes.strip() or None)
 
             for suffix in "mdrt":S.pop(prefix+suffix,None)
             S.saved=True
