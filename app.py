@@ -12,9 +12,9 @@ st.set_page_config(page_title="Llamadas · Casa Dorada",page_icon="☎",layout="
 S=st.session_state
 TZ=ZoneInfo("America/Mazatlan")
 TRANSFER="Transferencia a otro departamento"
-MOTIVOS=["Cotización","Reservación","Agente de OTA (Expedia u otra)","Seguimiento","Modificación","Cancelación","Transportación","All Inclusive","Daypass","Upgrade","Información general",TRANSFER,"Queja","Otro"]
+MOTIVOS=["Confirmación","Cotización","Transportación","Modificación","Time Share Owner","Daypass",TRANSFER,"All Inclusive","Información general del hotel","Upgrade","Dudas Hotelverse","Agente de OTA (Expedia u otra)","Seguimiento","Cancelación","Queja","Otro"]
 DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos y Bodas"]
-RESULTADOS=["Venta concretada","Cotización enviada","Seguimiento","Resuelto","Sin respuesta","Transferida"]
+RESULTADOS=["Cotización enviada","Seguimiento","Resuelto"]
 browser=components.declare_component("cd_sesion",path=str(Path(__file__).parent/"interfaz"))
 st.markdown("""<style>
 .block-container{padding-top:3rem;max-width:950px}
@@ -177,24 +177,34 @@ def record(agent,key):
         if st.checkbox("Se tomó mensaje",key=prefix+"mensaje") and outcome:
             outcome+=MARCA
     else:
-        outcome=choices("Resultado",RESULTADOS,prefix+"r")
+        result_options=RESULTADOS+["No interesado"] if reason=="Cotización" else RESULTADOS
+        outcome=choices("Resultado",result_options,prefix+"r")
+    no_interes_motivo=""
+    if reason=="Cotización" and outcome=="No interesado":
+        no_interes_motivo=st.text_input("Motivo de no interés (opcional)",key=prefix+"no_interes",max_chars=250)
     with st.container(key="info"+prefix):
         a,b=st.columns(2)
-        name=a.text_input("Nombre del huésped (opcional)",key=prefix+"guest",max_chars=120)
-        phone=b.text_input("Teléfono (opcional)",key=prefix+"phone",max_chars=20,placeholder="Solo número, sin +52")
+        name=a.text_input("Nombre del huésped",key=prefix+"guest",max_chars=120)
+        phone=b.text_input("Teléfono (opcional)",key=prefix+"phone",max_chars=20)
         notes=st.text_area("Comentarios (opcional)",key=prefix+"notes",max_chars=500,height=85,placeholder="Evita incluir datos de pago.")
         if st.button("Guardar llamada",type="primary",width="stretch"):
             if not reason or (reason==TRANSFER and not dept):
                 st.warning("Selecciona el motivo y, si corresponde, el departamento.")
                 return
-            if reason==TRANSFER and not outcome:
-                st.warning("Selecciona el resultado de la transferencia.")
+            if not outcome:
+                st.warning("Selecciona el resultado de la llamada.")
+                return
+            if not name.strip():
+                st.warning("Escribe el nombre del huésped.")
                 return
             phone_number=re.sub(r"^\s*(?:\+52|0052)\s*", "", phone.strip())
+            comments=notes.strip()
+            if no_interes_motivo.strip():
+                comments=(comments+"\n" if comments else "")+"Motivo de no interés: "+no_interes_motivo.strip()
             rpc("guardar",token=key,id=cid,motivo=reason,departamento=dept,resultado=outcome,
-                huesped=name.strip() or None,telefono=phone_number or None,notas=notes.strip() or None)
+                huesped=name.strip(),telefono=phone_number or None,notas=comments or None)
 
-            for suffix in "mdrt":S.pop(prefix+suffix,None)
+            for suffix in ("m","d","r","t","no_interes"):S.pop(prefix+suffix,None)
             S.saved=True
             st.rerun()
 
