@@ -14,7 +14,7 @@ TZ=ZoneInfo("America/Mazatlan")
 TRANSFER="Transferencia a otro departamento"
 MOTIVOS=["Confirmación","Cotización","Transportación","Modificación","Time Share Owner","Daypass",TRANSFER,"All Inclusive","Información general del hotel","Upgrade","Dudas Hotelverse","Agente de OTA (Expedia u otra)","Seguimiento","Cancelación","Queja","Otro"]
 DESTINOS=["Spa","Recepción","Concierge","Member Services","Actividades","Grupos y Bodas"]
-RESULTADOS=["Cotización enviada","Seguimiento","Resuelto"]
+RESULTADOS=["Cotización enviada","Seguimiento","Resuelto","Llamada cortada por conexión"]
 browser=components.declare_component("cd_sesion",path=str(Path(__file__).parent/"interfaz"))
 st.markdown("""<style>
 .block-container{padding-top:3rem;max-width:950px}
