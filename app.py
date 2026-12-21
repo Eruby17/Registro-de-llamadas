@@ -20,7 +20,7 @@ st.markdown("""<style>
 .block-container{padding-top:3rem;max-width:950px}
 .stButton button{min-height:64px;border-radius:14px;border-color:#a7c4c2}
 .stButton button p{font-weight:600;font-size:16px}
-.st-key-fin button{background:#ab3744!important;border:0;color:white!important}
+.st-key-fin button{min-height:64px;border-radius:14px;font-weight:600;background:#ab3744!important;border:0;color:white!important}
 .st-key-Saliente button{background:#205686;color:white}
 .brand{letter-spacing:4px;font:600 14px Georgia;color:#98672a;margin-bottom:10px}
 .clock{text-align:center;font:600 56px monospace;color:#5EEAD4;background:#1F2937;padding:18px;border-radius:18px;margin:6px 0 16px}
@@ -164,7 +164,14 @@ def record(agent,key):
             elapsed=duration(time.time()-row["inicio"].timestamp())
             st.markdown(f'<div class="clock">{elapsed}</div>',unsafe_allow_html=True)
         clock()
-        if st.button("Finalizar llamada",key="fin",width="stretch"):
+        # El reloj se actualiza en su propio fragmento. Enviar el teléfono y
+        # el clic juntos evita perder el último dígito al finalizar la llamada.
+        with st.form(f"en_curso_{cid}",enter_to_submit=False,border=False):
+            live_phone=st.text_input("Teléfono del huésped (opcional)",
+                                     key=f"en_curso_tel_{cid}",max_chars=20)
+            end_call=st.form_submit_button("Finalizar llamada",key="fin",width="stretch")
+        if end_call:
+            S[str(cid)+"phone"]=live_phone.strip()
             rpc("finalizar",token=key,id=cid)
             st.rerun()
         return
