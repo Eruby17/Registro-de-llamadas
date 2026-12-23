@@ -43,6 +43,10 @@ def settings():
     return url.split('//')[1],key
 
 def rpc(op,**datos):
+    if op in ("lista_admin","borrar_admin"):
+        if S.get("until",0)<=time.time():
+            raise ConfigError("Vuelve a ingresar a administración.")
+        datos["admin"]=True
     host,key=settings()
     headers={'apikey':key,'Content-Type':'application/json','Accept':'application/json'}
     if key.startswith("eyJ"):
@@ -61,7 +65,7 @@ def rpc(op,**datos):
         if resp.status==401:
             raise ConfigError("C01 · Clave rechazada. Revisa que esté completa y corresponda al mismo proyecto.")
         if resp.status==404 and op in CONTROL_OPS:
-            raise ConfigError("Ejecuta control_llamadas.sql en Supabase para habilitar esta opción.")
+            raise ConfigError("Ejecuta mis_llamadas.sql en Supabase para habilitar esta opción.")
         if resp.status==404:
             raise ConfigError("C02 · Revisa la URL, la Data API y la ejecución de conectar_api.sql en ese proyecto.")
         if resp.status==403:
@@ -143,7 +147,7 @@ def login():
 
             switch(token)
 
-CONTROL_OPS={"historial","eliminar","corregir","guardar_ajuste"}
+CONTROL_OPS={"mis_llamadas","mi_duracion","lista_admin","borrar_admin","guardar_ajuste"}
 AVISO=10*60
 REVISION=15*60
 
@@ -162,69 +166,55 @@ def validar_tiempo(value,original):
     st.warning("Indica una duración de al menos un segundo que no supere el tiempo registrado.")
     return False
 
-def ajustes(row,key,nombre,op):
-    cid=row["id"]
-    tag=f"{op}_{cid}_{'guardada' if row.get('motivo') else 'pendiente' if row['fin'] else 'activa'}"
-    borrar=op=="eliminar"
-    title="Eliminar llamada de prueba" if borrar else "Corregir duración guardada"
-    with st.expander(title):
-        momento=row["inicio"].astimezone(TZ).strftime("%d/%m/%Y · %H:%M:%S")
-        st.text(f"#{cid} · {nombre} · {momento} · {row['tipo']}")
-        if row.get("motivo"):st.text(row["motivo"])
-        with st.form(tag,clear_on_submit=True,enter_to_submit=False):
-            if borrar:
-                st.warning("El borrado es permanente. Verifica el número de llamada y la hora.")
-                seconds=None
-            else:
-                original=int((row["fin"]-row["inicio"]).total_seconds())
-                st.caption("Duración actual "+duration(original)+". Escribe el tiempo real de conversación.")
-                seconds=tiempo_real(tag)
-            confirm=st.checkbox(f"Confirmo que quiero {'eliminar' if borrar else 'corregir'} la llamada #{cid}",key=tag+"_ok")
-            pin=st.text_input("Clave especial",type="password",key=tag+"_clave",max_chars=64)
-            submit=st.form_submit_button("Eliminar definitivamente" if borrar else "Guardar corrección",width="stretch")
-        if not submit:return
-        if not confirm or not pin:
-            st.warning("Marca la confirmación e ingresa la clave especial.")
-            return
-        if not borrar and not validar_tiempo(seconds,original):return
-        secret=st.secrets.get("DELETE_PASSWORD") or st.secrets.get("supabase",{}).get("DELETE_PASSWORD")
-        if not secret:
-            st.error("Configura DELETE_PASSWORD en Secrets para habilitar esta acción.")
-            return
-        valid=secrets.compare_digest(pin.encode(),str(secret).encode())
-        status=rpc(op,token=key,id=cid,valido=valid,segundos=seconds,**snapshot(row))
-        if status=="bloqueado":st.error("Demasiados intentos. Espera cinco minutos.")
-        elif status=="denegado" or not valid:st.error("Clave incorrecta. No hubo cambios.")
-        elif status=="ok":
-            S["aviso_control"]=f"Llamada #{cid} eliminada." if borrar else f"Duración de la llamada #{cid} corregida a {duration(seconds)}."
-            st.rerun()
-        else:st.error("No se pudo confirmar el cambio. Actualiza la página.")
-
-def historial(key,nombre):
-    if not st.toggle("Revisar llamadas guardadas",key="ver_historial"):return
-    day=st.date_input("Día de la llamada",value=datetime.now(TZ).date(),key="dia_control")
-    rows=rpc("historial",token=key,dia=day.isoformat())
-    if not rows:
-        st.info("Este agente no tiene llamadas guardadas ese día.")
-        return
-    items={}
-    for row in rows:
-        row=row.copy()
-        for field in ("inicio","fin"):row[field]=datetime.fromisoformat(row[field])
-        items[row["id"]]=row
+def manage_call(items,admin,token):
     def label(cid):
         r=items[cid]
-        length=duration((r["fin"]-r["inicio"]).total_seconds())
-        return f"#{cid} · {r['inicio'].astimezone(TZ):%H:%M:%S} · {r['tipo']} · {r['motivo']} · {length}"
-    chosen=st.selectbox("Llamada de "+nombre,list(items),format_func=label,index=None,
-                        placeholder="Selecciona por hora y motivo",key=f"elegir_{day}")
-    if chosen in items:
-        for op in ("corregir","eliminar"):ajustes(items[chosen],key,nombre,op)
+        when=datetime.fromisoformat(r["Inicio"]).astimezone(TZ)
+        length=duration(r["Segundos"]) if r["fin"] else "En curso"
+        return f"#{cid} · {when:%d/%m %H:%M:%S} · {r['Agente']} · {r['Tipo']} · {r['Motivo'] or 'Sin clasificar'} · {length}"
+    action="Eliminar llamada de prueba" if admin else "Corregir duración"
+    with st.expander(action):
+        cid=st.selectbox("Selecciona una llamada",list(items),format_func=label,index=None,
+                         key="admin_pick" if admin else "my_pick",placeholder="Busca por número, hora o motivo")
+        if cid not in items:return
+        row=items[cid]
+        tag=f"{admin}_{cid}_{row['fin']}_{bool(row['Motivo'])}"
+        snapshot_args=dict(id=cid,inicio=row["Inicio"],fin=row["fin"],guardada=row["Motivo"] is not None)
+        st.text(label(cid))
+        if admin:
+            st.warning("El borrado es permanente. Verifica el agente, la hora y el número de llamada.")
+            with st.form(tag,clear_on_submit=True,enter_to_submit=False):
+                confirm=st.checkbox(f"Confirmo el borrado de la llamada #{cid}")
+                pin=st.text_input("Clave especial",type="password",max_chars=64)
+                submit=st.form_submit_button("Eliminar definitivamente")
+            if not submit:return
+            if not confirm or not pin:
+                st.warning("Confirma la llamada e ingresa la clave especial.")
+                return
+            secret=st.secrets.get("DELETE_PASSWORD") or st.secrets.get("supabase",{}).get("DELETE_PASSWORD")
+            if not secret:
+                st.error("Configura DELETE_PASSWORD en Secrets.")
+                return
+            valid=secrets.compare_digest(pin.encode(),str(secret).encode())
+            status=rpc("borrar_admin",agente=row["agente_id"],valido=valid,**snapshot_args)
+            if status=="bloqueado":return st.error("Espera cinco minutos antes de volver a intentar.")
+            if status!="ok" or not valid:return st.error("No se eliminó la llamada. Verifica la clave.")
+            S["admin_notice"]=f"Llamada #{cid} eliminada."
+        else:
+            st.caption("Escribe el tiempo real si olvidaste detener el cronómetro. Solo puedes reducir la duración.")
+            with st.form(tag,enter_to_submit=False):
+                seconds=tiempo_real(tag)
+                submit=st.form_submit_button("Guardar corrección",type="primary")
+            if not submit:return
+            if not validar_tiempo(seconds,row["Segundos"]):return
+            if seconds==row["Segundos"]:return st.info("La duración ya coincide.")
+            status=rpc("mi_duracion",token=token,segundos=seconds,**snapshot_args)
+            if status!="ok":return st.error("No se pudo confirmar la corrección.")
+            S["my_notice"]=f"Llamada #{cid} corregida a {duration(seconds)}."
+        st.rerun()
 
 
 def record(agent,key):
-    notice=S.pop("aviso_control",None)
-    if notice:st.success(notice)
     pending=[agent["pendiente"]] if agent.get("pendiente") else []
 
     if not pending:
@@ -235,7 +225,6 @@ def record(agent,key):
                 rpc("iniciar",token=key,tipo=t)
 
                 st.rerun()
-        historial(key,agent["nombre"])
         return
     row=pending[0].copy()
     for col in ("inicio","fin"):
@@ -262,7 +251,6 @@ def record(agent,key):
             S[str(cid)+"phone"]=live_phone.strip()
             rpc("finalizar",token=key,id=cid)
             st.rerun()
-        ajustes(row,key,agent["nombre"],"eliminar")
         return
     original=int((row["fin"]-row["inicio"]).total_seconds())
     st.subheader("Duración · "+duration(original))
@@ -318,7 +306,6 @@ def record(agent,key):
             S.saved=True
             st.rerun()
 
-    ajustes(row,key,agent["nombre"],"eliminar")
 
 def authorize():
     if S.get("until",0)>time.time():return True
@@ -355,29 +342,52 @@ def reports():
         if st.button("Agregar agente") and new:
             rpc("agregar",nombre=new)
             st.rerun()
-    today=datetime.now(TZ).date()
-    x,y,z=st.columns(3)
-    start=x.date_input("Desde",today.replace(day=1))
-    end=y.date_input("Hasta",today)
-    who=z.selectbox("Agente",["Todos"]+[a["nombre"] for a in agents])
-    left,middle,right=st.columns(3)
-    direction=left.selectbox("Tipo de llamada",["Todas","Entrante","Saliente"])
-    reason=middle.selectbox("Motivo",["Todos",*MOTIVOS])
-    destination=right.selectbox("Departamento",["Todos",*DESTINOS],
-                                disabled=reason not in ("Todos",TRANSFER))
-    if reason not in ("Todos",TRANSFER):
-        destination="Todos"
-    if start>end:return st.warning("Revisa las fechas.")
-    rows=rpc("informe",desde=datetime.combine(start,datetime.min.time(),TZ).isoformat(),
-             hasta=datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ).isoformat(),
-             nombre=None if who=="Todos" else who)
+    call_list(agents=agents)
 
-    df=pd.DataFrame([r for r in map(desglosar,rows)
-        if (who=="Todos" or r["Agente"]==who)
-        and (direction=="Todas" or r["Tipo"]==direction)
-        and (reason=="Todos" or r["Motivo"]==reason)
-        and (destination=="Todos" or r.get("Destino")==destination)])
-    if df.empty:return st.info("No hay llamadas que coincidan con los filtros.")
+def call_list(agents=None,token=None):
+    admin=agents is not None
+    notice=S.pop("admin_notice" if admin else "my_notice",None)
+    if notice:st.success(notice)
+    today=datetime.now(TZ).date()
+    state="Guardadas"
+    who=None
+    scope="admin" if admin else "personal"
+    cols=st.columns(4 if admin else 2)
+    start=cols[0].date_input("Desde",today.replace(day=1),key=scope+"_from")
+    end=cols[1].date_input("Hasta",today,key=scope+"_to")
+    if admin:
+        names={a["nombre"]:a["id"] for a in agents}
+        who=names.get(cols[2].selectbox("Agente",["Todos",*names]))
+        state=cols[3].selectbox("Estado",["Guardadas","En curso","Pendientes"])
+    if not start or not end or start>end:return st.warning("Revisa las fechas.")
+    limits=dict(desde=datetime.combine(start,datetime.min.time(),TZ).isoformat(),
+                hasta=datetime.combine(end+timedelta(days=1),datetime.min.time(),TZ).isoformat())
+    if admin:
+        rows=rpc("lista_admin",agente=who,estado=state,**limits)
+    else:
+        rows=rpc("mis_llamadas",token=token,**limits)
+    saved=state=="Guardadas"
+    cols=st.columns(3 if saved else 1)
+    direction=cols[0].selectbox("Tipo de llamada",["Todas","Entrante","Saliente"],key=scope+"_type")
+    reason=destination="Todos"
+    if saved:
+        reason=cols[1].selectbox("Motivo",["Todos",*MOTIVOS],key=scope+"_reason")
+        allowed=reason in ("Todos",TRANSFER)
+        value=cols[2].selectbox("Departamento",["Todos",*DESTINOS],disabled=not allowed,key=scope+"_department")
+        if allowed:destination=value
+    items={r["ID"]:r for r in map(desglosar,rows)
+           if (direction=="Todas" or r["Tipo"]==direction)
+           and (reason=="Todos" or r["Motivo"]==reason)
+           and (destination=="Todos" or r.get("Destino")==destination)}
+    if not items:return st.info("No hay llamadas que coincidan con los filtros.")
+    df=pd.DataFrame(items.values()).drop(columns=["agente_id","fin"])
+    if not admin:df=df.drop(columns=["Huésped","Teléfono","Comentarios"],errors="ignore")
+    df["Inicio"]=pd.to_datetime(df.Inicio,utc=True,format="mixed").dt.tz_convert(TZ).dt.tz_localize(None)
+    if not saved:
+        st.caption("Estas llamadas aún no cuentan para las estadísticas. Elige el día en que comenzaron.")
+        st.dataframe(df[["ID","Agente","Inicio","Tipo"]],hide_index=True,width="stretch")
+        manage_call(items,admin,token)
+        return
     summary=resumen_atencion(df)
     if not summary.empty:
         st.subheader("Atención por departamento")
@@ -388,14 +398,15 @@ def reports():
     selected=st.selectbox("Resultado",["Todos",*options])
     if selected!="Todos":
         df=df.loc[df.Resultado==selected].copy()
-        st.caption("El filtro de resultado se aplica al detalle, las métricas siguientes y la hoja Llamadas. El resumen conserva todos los resultados.")
-    df["Inicio"]=pd.to_datetime(df.Inicio,utc=True,format="mixed").dt.tz_convert(TZ).dt.tz_localize(None)
+        st.caption("El filtro de resultado se aplica al detalle y las métricas siguientes. El resumen conserva todos los resultados.")
     df["Duración"]=df.Segundos.map(duration)
     x,y,z=st.columns(3)
     x.metric("Llamadas",len(df))
     y.metric("Tiempo total",duration(df.Segundos.sum()))
     z.metric("Promedio",duration(df.Segundos.mean()))
     st.dataframe(df,hide_index=True)
+    manage_call({i:r for i,r in items.items() if selected=="Todos" or r["Resultado"]==selected},admin,token)
+    if not admin:return
     data=io.BytesIO()
     with pd.ExcelWriter(data,engine="openpyxl") as writer:
         df.to_excel(writer,index=False,sheet_name="Llamadas",freeze_panes=(1,0))
@@ -431,8 +442,8 @@ def main():
     if agents:agents[0]["vence"]=datetime.fromisoformat(agents[0]["vence"])
 
     if value["token"] and not agents:switch()
-    page=st.sidebar.radio("Casa Dorada",["Registro de llamadas","Reportes y administración"])
-    if page!="Registro de llamadas":
+    page=st.sidebar.radio("Casa Dorada",["Registro de llamadas","Mis llamadas","Reportes y administración"])
+    if page=="Reportes y administración":
         st.header("Reportes")
         reports()
         return
@@ -447,7 +458,13 @@ def main():
     if y.button("Cambiar agente",width="stretch"):
         rpc("salir",token=key)
         switch()
-    record(agent,key)
+    if page=="Mis llamadas":
+        st.header("Mis llamadas")
+        if agent.get("pendiente"):
+            st.info("Tienes una llamada en curso o pendiente. Vuelve a Registro de llamadas para terminarla.")
+        call_list(token=key)
+    else:
+        record(agent,key)
 
 try:
     settings()
