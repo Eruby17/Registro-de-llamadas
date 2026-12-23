@@ -49,7 +49,8 @@ def rpc(op,**datos):
         headers["Authorization"]="Bearer "+key
     conn=http.client.HTTPSConnection(host,timeout=25)
     try:
-        conn.request("POST","/rest/v1/rpc/cd_llamadas_api_v1",
+        fn="cd_control_llamadas_v1" if op in CONTROL_OPS else "cd_llamadas_api_v1"
+        conn.request("POST","/rest/v1/rpc/"+fn,
                      json.dumps(dict(op=op,datos=datos)).encode(),headers)
         resp=conn.getresponse()
         raw=resp.read()
@@ -59,6 +60,8 @@ def rpc(op,**datos):
             body=None
         if resp.status==401:
             raise ConfigError("C01 · Clave rechazada. Revisa que esté completa y corresponda al mismo proyecto.")
+        if resp.status==404 and op in CONTROL_OPS:
+            raise ConfigError("Ejecuta control_llamadas.sql en Supabase para habilitar esta opción.")
         if resp.status==404:
             raise ConfigError("C02 · Revisa la URL, la Data API y la ejecución de conectar_api.sql en ese proyecto.")
         if resp.status==403:
@@ -140,7 +143,88 @@ def login():
 
             switch(token)
 
+CONTROL_OPS={"historial","eliminar","corregir","guardar_ajuste"}
+AVISO=10*60
+REVISION=15*60
+
+def snapshot(row):
+    return dict(inicio=row["inicio"].isoformat(),fin=row["fin"].isoformat() if row["fin"] else None,
+                guardada=row.get("motivo") is not None)
+
+def tiempo_real(tag):
+    left,right=st.columns(2)
+    mins=left.number_input("Minutos",min_value=0,value=0,step=1,key=tag+"_min")
+    secs=right.number_input("Segundos",min_value=0,max_value=59,value=0,step=1,key=tag+"_seg")
+    return int(mins)*60+int(secs)
+
+def validar_tiempo(value,original):
+    if value is None or 0<value<=original:return True
+    st.warning("Indica una duración de al menos un segundo que no supere el tiempo registrado.")
+    return False
+
+def ajustes(row,key,nombre,op):
+    cid=row["id"]
+    tag=f"{op}_{cid}_{'guardada' if row.get('motivo') else 'pendiente' if row['fin'] else 'activa'}"
+    borrar=op=="eliminar"
+    title="Eliminar llamada de prueba" if borrar else "Corregir duración guardada"
+    with st.expander(title):
+        momento=row["inicio"].astimezone(TZ).strftime("%d/%m/%Y · %H:%M:%S")
+        st.text(f"#{cid} · {nombre} · {momento} · {row['tipo']}")
+        if row.get("motivo"):st.text(row["motivo"])
+        with st.form(tag,clear_on_submit=True,enter_to_submit=False):
+            if borrar:
+                st.warning("El borrado es permanente. Verifica el número de llamada y la hora.")
+                seconds=None
+            else:
+                original=int((row["fin"]-row["inicio"]).total_seconds())
+                st.caption("Duración actual "+duration(original)+". Escribe el tiempo real de conversación.")
+                seconds=tiempo_real(tag)
+            confirm=st.checkbox(f"Confirmo que quiero {'eliminar' if borrar else 'corregir'} la llamada #{cid}",key=tag+"_ok")
+            pin=st.text_input("Clave especial",type="password",key=tag+"_clave",max_chars=64)
+            submit=st.form_submit_button("Eliminar definitivamente" if borrar else "Guardar corrección",width="stretch")
+        if not submit:return
+        if not confirm or not pin:
+            st.warning("Marca la confirmación e ingresa la clave especial.")
+            return
+        if not borrar and not validar_tiempo(seconds,original):return
+        secret=st.secrets.get("DELETE_PASSWORD") or st.secrets.get("supabase",{}).get("DELETE_PASSWORD")
+        if not secret:
+            st.error("Configura DELETE_PASSWORD en Secrets para habilitar esta acción.")
+            return
+        valid=secrets.compare_digest(pin.encode(),str(secret).encode())
+        status=rpc(op,token=key,id=cid,valido=valid,segundos=seconds,**snapshot(row))
+        if status=="bloqueado":st.error("Demasiados intentos. Espera cinco minutos.")
+        elif status=="denegado" or not valid:st.error("Clave incorrecta. No hubo cambios.")
+        elif status=="ok":
+            S["aviso_control"]=f"Llamada #{cid} eliminada." if borrar else f"Duración de la llamada #{cid} corregida a {duration(seconds)}."
+            st.rerun()
+        else:st.error("No se pudo confirmar el cambio. Actualiza la página.")
+
+def historial(key,nombre):
+    if not st.toggle("Revisar llamadas guardadas",key="ver_historial"):return
+    day=st.date_input("Día de la llamada",value=datetime.now(TZ).date(),key="dia_control")
+    rows=rpc("historial",token=key,dia=day.isoformat())
+    if not rows:
+        st.info("Este agente no tiene llamadas guardadas ese día.")
+        return
+    items={}
+    for row in rows:
+        row=row.copy()
+        for field in ("inicio","fin"):row[field]=datetime.fromisoformat(row[field])
+        items[row["id"]]=row
+    def label(cid):
+        r=items[cid]
+        length=duration((r["fin"]-r["inicio"]).total_seconds())
+        return f"#{cid} · {r['inicio'].astimezone(TZ):%H:%M:%S} · {r['tipo']} · {r['motivo']} · {length}"
+    chosen=st.selectbox("Llamada de "+nombre,list(items),format_func=label,index=None,
+                        placeholder="Selecciona por hora y motivo",key=f"elegir_{day}")
+    if chosen in items:
+        for op in ("corregir","eliminar"):ajustes(items[chosen],key,nombre,op)
+
+
 def record(agent,key):
+    notice=S.pop("aviso_control",None)
+    if notice:st.success(notice)
     pending=[agent["pendiente"]] if agent.get("pendiente") else []
 
     if not pending:
@@ -151,6 +235,7 @@ def record(agent,key):
                 rpc("iniciar",token=key,tipo=t)
 
                 st.rerun()
+        historial(key,agent["nombre"])
         return
     row=pending[0].copy()
     for col in ("inicio","fin"):
@@ -161,8 +246,11 @@ def record(agent,key):
         @st.fragment(run_every=1)
         def clock():
             if time.time()>=agent["vence"].timestamp():st.rerun()
-            elapsed=duration(time.time()-row["inicio"].timestamp())
+            running=time.time()-row["inicio"].timestamp()
+            elapsed=duration(running)
             st.markdown(f'<div class="clock">{elapsed}</div>',unsafe_allow_html=True)
+            if running>=AVISO:
+                st.warning("El cronómetro sigue activo. Si ya terminó la llamada, pulsa Finalizar llamada y ajusta la duración.")
         clock()
         # El reloj se actualiza en su propio fragmento. Enviar el teléfono y
         # el clic juntos evita perder el último dígito al finalizar la llamada.
@@ -174,8 +262,18 @@ def record(agent,key):
             S[str(cid)+"phone"]=live_phone.strip()
             rpc("finalizar",token=key,id=cid)
             st.rerun()
+        ajustes(row,key,agent["nombre"],"eliminar")
         return
-    st.subheader("Duración · "+duration((row["fin"]-row["inicio"]).total_seconds()))
+    original=int((row["fin"]-row["inicio"]).total_seconds())
+    st.subheader("Duración · "+duration(original))
+    review=original>=REVISION
+    if review:
+        st.warning("La llamada duró 15 minutos o más. Confirma la duración antes de guardarla.")
+    mode=st.radio("Duración de la llamada",["Conservar tiempo registrado","Corregir duración"],
+                  index=None if review else 0,horizontal=True,key=f"modo_{cid}")
+    seconds=tiempo_real(f"ajuste_{cid}") if mode=="Corregir duración" else None
+    if seconds and seconds<=original:
+        st.caption("Se guardará "+duration(seconds)+" desde el inicio original.")
     prefix=str(cid)
     reason=choices("Motivo de la llamada",MOTIVOS,prefix+"m")
     dept=choices("Departamento de destino",DESTINOS,prefix+"d") if reason==TRANSFER else None
@@ -195,6 +293,10 @@ def record(agent,key):
         phone=b.text_input("Teléfono (opcional)",key=prefix+"phone",max_chars=20)
         notes=st.text_area("Comentarios (opcional)",key=prefix+"notes",max_chars=500,height=85,placeholder="Evita incluir datos de pago.")
         if st.button("Guardar llamada",type="primary",width="stretch"):
+            if mode is None:
+                st.warning("Confirma o corrige la duración.")
+                return
+            if not validar_tiempo(seconds,original):return
             if not reason or (reason==TRANSFER and not dept):
                 st.warning("Selecciona el motivo y, si corresponde, el departamento.")
                 return
@@ -208,12 +310,15 @@ def record(agent,key):
             comments=notes.strip()
             if no_interes_motivo.strip():
                 comments=(comments+"\n" if comments else "")+"Motivo de no interés: "+no_interes_motivo.strip()
-            rpc("guardar",token=key,id=cid,motivo=reason,departamento=dept,resultado=outcome,
+            extra=dict(segundos=seconds,**snapshot(row)) if seconds is not None else {}
+            rpc("guardar_ajuste" if extra else "guardar",token=key,id=cid,**extra,motivo=reason,departamento=dept,resultado=outcome,
                 huesped=name.strip(),telefono=phone_number or None,notas=comments or None)
 
             for suffix in ("m","d","r","t","no_interes"):S.pop(prefix+suffix,None)
             S.saved=True
             st.rerun()
+
+    ajustes(row,key,agent["nombre"],"eliminar")
 
 def authorize():
     if S.get("until",0)>time.time():return True
